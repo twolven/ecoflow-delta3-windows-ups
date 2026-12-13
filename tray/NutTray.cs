@@ -235,6 +235,11 @@ sealed class TrayApp : IDisposable
     readonly string _ups, _host; readonly int _port;
     readonly NotifyIcon _icon = new NotifyIcon();
     readonly Timer _timer = new Timer();
+    // Retry timer: a failed poll while connected is retried after 2, 4, 8 and 16 s before "Lost contact" is shown.
+    // Worst case is ~30 s of delays plus up to five fetch attempts (each up to ~3.5 s), so up to ~45 s in total.
+    readonly Timer _retry = new Timer();
+    static readonly int[] RetryDelays = { 2000, 4000, 8000, 16000 };
+    int _retryCount;
     readonly TraySettings _cfg;
     string _lastStatus; bool _comm = true; bool _first = true;
     string _model = Title;
@@ -256,8 +261,10 @@ sealed class TrayApp : IDisposable
         _icon.Text = Title + " — connecting…";
         _icon.Visible = true;
         _timer.Tick += (s, e) => Poll();
+        _retry.Tick += (s, e) => RetryTick();
         Poll();
-        _timer.Start();
+        // Poll() may already have started the retry sequence (it stops _timer); never start both.
+        if (!_retry.Enabled) _timer.Start();
     }
 
     // ---- upsd protocol: "LIST VAR <ups>" -> lines 'VAR <ups> <name> "<value>"' ... 'END LIST VAR <ups>'
@@ -299,11 +306,50 @@ sealed class TrayApp : IDisposable
         var v = Fetch();
         if (v == null)
         {
-            if (_comm && !_first) Balloon(6000, "Lost contact with the UPS (NUT service down or USB unplugged).", ToolTipIcon.Warning);
+            if (_comm && !_first)
+            {
+                // Was connected: ride out a short blip (service restart, BLE reconnect) before alarming anyone.
+                _timer.Stop();
+                _retryCount = 0;
+                ScheduleRetry();
+                return;
+            }
             _comm = false; _first = false;
             SetIcon(-1, State.NoComm, _model + "\nno data");
             return;
         }
+        Apply(v);
+    }
+
+    void ScheduleRetry()
+    {
+        SetTip(_model + "\nreconnecting… (retry " + (_retryCount + 1) + "/" + RetryDelays.Length + ")");   // icon is left as it was
+        _retry.Interval = RetryDelays[_retryCount];
+        _retry.Start();
+    }
+
+    void RetryTick()
+    {
+        _retry.Stop();
+        var v = Fetch();
+        if (v != null)
+        {
+            _retryCount = 0;
+            Apply(v);                 // silent: _comm is still true, so no "Reconnected" toast
+            _timer.Start();
+            return;
+        }
+        _retryCount++;
+        if (_retryCount < RetryDelays.Length) { ScheduleRetry(); return; }
+        _retryCount = 0;
+        Balloon(6000, "Lost contact with the UPS (NUT service down, or the USB/Bluetooth link dropped).", ToolTipIcon.Warning);
+        _comm = false;
+        SetIcon(-1, State.NoComm, _model + "\nno data");
+        _timer.Start();
+    }
+
+    void Apply(Dictionary<string, string> v)
+    {
         string st = v["ups.status"];
         int pct = -1; double pd;
         // Bridges such as the BLE one report fractional charge ("88.61"); int.TryParse would reject it.
@@ -318,7 +364,8 @@ sealed class TrayApp : IDisposable
         else if (_lastStatus != null)
         {
             bool wasOB = Has(_lastStatus, "OB"), wasLB = Has(_lastStatus, "LB");
-            if (lb && !wasLB)      Balloon(10000, "LOW BATTERY (" + pct + "%) — NUT will shut the PC down.", ToolTipIcon.Error);
+            // With ignorelb NUT also flags LB on mains (OL LB) when charge < threshold; only OB+LB means a shutdown is coming.
+            if (lb && ob && !(wasLB && wasOB)) Balloon(10000, "LOW BATTERY (" + pct + "%) — NUT will shut the PC down.", ToolTipIcon.Error);
             else if (ob && !wasOB) Balloon(8000, "Power lost — running on battery (" + pct + "%).", ToolTipIcon.Warning);
             else if (wasOB && !ob) Balloon(5000, "Mains power restored (" + pct + "%).", ToolTipIcon.Info);
         }
@@ -330,8 +377,11 @@ sealed class TrayApp : IDisposable
         var old = _icon.Icon;
         _icon.Icon = IconFactory.Make(pct, s);
         if (old != null) old.Dispose();
-        _icon.Text = tip.Length > 127 ? tip.Substring(0, 127) : tip;
+        SetTip(tip);
     }
+
+    // NotifyIcon.Text throws ArgumentOutOfRangeException above 63 characters on .NET Framework.
+    void SetTip(string tip) { _icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip; }
 
     void Balloon(int ms, string text, ToolTipIcon kind) { if (_cfg.Notify) _icon.ShowBalloonTip(ms, _model, text, kind); }
 
@@ -339,7 +389,7 @@ sealed class TrayApp : IDisposable
     {
         var v = Fetch();
         string txt;
-        if (v == null) txt = "No data — NUT service down or UPS unplugged.";
+        if (v == null) txt = "No data — NUT service down, or the USB/Bluetooth link to the UPS dropped.";
         else
         {
             var keys = new[] { "ups.status", "battery.charge", "battery.charge.low", "battery.voltage", "battery.runtime",
@@ -358,7 +408,7 @@ sealed class TrayApp : IDisposable
         using (var f = new SettingsForm(_cfg, _model))
         {
             if (f.ShowDialog() != DialogResult.OK) return;
-            _timer.Interval = _cfg.PollSeconds * 1000;
+            _timer.Interval = _cfg.PollSeconds * 1000;   // on a stopped timer (mid-retry) this does not start it
             if (f.NutChanged) Balloon(4000, "Settings saved — NUT service restarted.", ToolTipIcon.Info);
         }
     }
@@ -376,7 +426,7 @@ sealed class TrayApp : IDisposable
         return p.Count > 0 ? string.Join(", ", p.ToArray()) : st;
     }
 
-    public void Dispose() { _timer.Dispose(); _icon.Visible = false; _icon.Dispose(); }
+    public void Dispose() { _timer.Dispose(); _retry.Dispose(); _icon.Visible = false; _icon.Dispose(); }
 }
 
 enum State { Online, OnBattery, LowBattery, Unknown, NoComm }

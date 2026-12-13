@@ -1,18 +1,33 @@
+<#
+.SYNOPSIS
+  Switch NUT from the USB driver to the read-only EcoFlow Bluetooth bridge (see ble\README.md).
+
+.PARAMETER NutDir
+  Where NUT lives (the main installer's -InstallDir). Default C:\NUT.
+.PARAMETER LowBatteryPercent
+  Charge % at which NUT declares LB. Default: carried over from override.battery.charge.low in the existing
+  ups.conf, else 15. Written to low-battery.txt for the bridge and to the new ups.conf for NUT and the tray.
+#>
 [CmdletBinding()]
-param()
+param(
+    [string]$NutDir = 'C:\NUT',
+    [ValidateRange(5,90)][int]$LowBatteryPercent = 0
+)
 $ErrorActionPreference = 'Stop'
+# Absolute path (resolved against the shell's current location, not the process directory).
+$NutDir = [IO.Path]::GetFullPath([IO.Path]::Combine((Get-Location).ProviderPath, $NutDir))
 $sourceRoot = $PSScriptRoot
 $installRoot = 'C:\ProgramData\EcoFlowBLE'
 $serviceName = 'Network UPS Tools'
 $taskName = 'EcoFlowBLE'
 $probeName = 'EcoFlowBLE-Probe'
-$nutConfig = 'C:\NUT\etc\ups.conf'
+$nutConfig = Join-Path $NutDir 'etc\ups.conf'
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) { throw 'Run this installer with administrator rights.' }
 function Invoke-UpSc([string]$UpsName) {
     $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = 'C:\NUT\bin\upsc.exe'
+    $info.FileName = Join-Path $NutDir 'bin\upsc.exe'
     $info.Arguments = $UpsName
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -35,6 +50,32 @@ $backup = "$nutConfig.bak-ble-$stamp"
 try {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'machine-user-id.dpapi'))) { throw 'Encrypted account ID has not been staged (run stage_machine.py).' }
     if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'serial.txt'))) { throw 'No serial.txt (run scan.py --save).' }
+    if (-not (Test-Path -LiteralPath $nutConfig)) { throw "NUT is not installed at $NutDir (no $nutConfig). Run Install.ps1 first, or pass -NutDir." }
+    $venvPython = Join-Path $sourceRoot '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $venvPython)) { throw 'No .venv (run: uv venv --python 3.13 .venv, then uv pip install -r requirements-lock.txt).' }
+    # Fail early on a model the bridge cannot read (prints the display name for the configured serial).
+    # The service has no ECOFLOW_SERIAL, it reads serial.txt: check exactly that, not a stray environment value.
+    $previousPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $savedSerial = $env:ECOFLOW_SERIAL
+    Remove-Item Env:\ECOFLOW_SERIAL -ErrorAction SilentlyContinue
+    try { $modelOutput = @(& $venvPython (Join-Path $sourceRoot 'bridge.py') --model 2>&1 | ForEach-Object { "$_" }); $modelCode = $LASTEXITCODE }
+    finally {
+        $ErrorActionPreference = $previousPreference
+        if ($null -ne $savedSerial) { $env:ECOFLOW_SERIAL = $savedSerial }
+    }
+    if ($modelCode -ne 0) { throw "Unsupported or unreadable EcoFlow serial: $($modelOutput -join ' ')" }
+    $modelName = ($modelOutput | Select-Object -Last 1).Trim()
+    Write-Output "Model: $modelName"
+    if ($LowBatteryPercent -eq 0) {
+        $LowBatteryPercent = 15
+        $currentConfig = Get-Content -LiteralPath $nutConfig -Raw
+        if ($currentConfig -match '(?m)^\s*override\.battery\.charge\.low\s*=\s*(\d+)') {
+            $carried = [int]$Matches[1]
+            if ($carried -ge 5 -and $carried -le 90) { $LowBatteryPercent = $carried }
+        }
+    }
+    Write-Output "Low-battery threshold: $LowBatteryPercent%"
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($existing) {
         if (Test-Path -LiteralPath (Join-Path $installRoot 'installation.json')) { throw 'EcoFlowBLE is already installed; refusing an implicit overwrite.' }
@@ -52,7 +93,7 @@ try {
         $stalePath = Join-Path $installRoot $stale
         if (Test-Path -LiteralPath $stalePath) { Remove-Item -LiteralPath $stalePath -Recurse -Force }
     }
-    $runtimeSource = (& (Join-Path $sourceRoot '.venv\Scripts\python.exe') -c 'import sys; print(sys.base_prefix)').Trim()
+    $runtimeSource = (& $venvPython -c 'import sys; print(sys.base_prefix)').Trim()
     if (-not (Test-Path -LiteralPath (Join-Path $runtimeSource 'python.exe'))) { throw 'Python runtime not found.' }
     $runtime = Join-Path $installRoot 'runtime'
     New-Item -ItemType Directory -Path $runtime -Force | Out-Null
@@ -60,7 +101,7 @@ try {
     $sitePackages = Join-Path $runtime 'Lib\site-packages'
     New-Item -ItemType Directory -Path $sitePackages -Force | Out-Null
     Get-ChildItem -LiteralPath (Join-Path $sourceRoot '.venv\Lib\site-packages') | Copy-Item -Destination $sitePackages -Recurse -Force
-    foreach ($file in @('bridge.py', 'secure_store.py', 'serial.txt')) {
+    foreach ($file in @('bridge.py', 'models.py', 'secure_store.py', 'serial.txt')) {
         Copy-Item -LiteralPath (Join-Path $sourceRoot $file) -Destination (Join-Path $installRoot $file)
     }
     $vendorTarget = Join-Path $installRoot 'vendor\ha-ef-ble\custom_components\ef_ble'
@@ -72,6 +113,8 @@ try {
     # Make every copied/pre-existing item inherit the protected folder ACL (drops any explicit ACEs).
     & icacls.exe (Join-Path $installRoot '*') /reset /T /Q | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not reset permissions inside install directory.' }
+    # Written after the ACL reset so it inherits the protected folder ACL; the bridge reads it at start.
+    Set-Content -LiteralPath (Join-Path $installRoot 'low-battery.txt') -Value "$LowBatteryPercent" -Encoding ASCII
     $secret = Join-Path $installRoot 'user-id.dpapi'
     Copy-Item -LiteralPath (Join-Path $sourceRoot 'machine-user-id.dpapi') -Destination $secret
     & icacls.exe $secret /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
@@ -106,7 +149,7 @@ try {
     }
     $action = New-ScheduledTaskAction -Execute $python -Argument ('"{0}"' -f (Join-Path $installRoot 'bridge.py')) -WorkingDirectory $installRoot
     $trigger = New-ScheduledTaskTrigger -AtStartup
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Description 'Read-only EcoFlow DELTA 3 Plus Bluetooth telemetry for NUT; no output controls.' | Out-Null
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Description "Read-only EcoFlow $modelName Bluetooth telemetry for NUT; no output controls." | Out-Null
     Start-ScheduledTask -TaskName $taskName
     $deadline = (Get-Date).AddSeconds(60)
     $ready = $false
@@ -120,15 +163,20 @@ try {
     } until ($ready -or (Get-Date) -ge $deadline)
     if (-not $ready) { throw 'Persistent SYSTEM bridge did not produce fresh telemetry.' }
     Copy-Item -LiteralPath $nutConfig -Destination $backup
-    $newConfig = @'
+    # ignorelb + override.* make NUT compute LB from the threshold (as the USB config does), so the tray's
+    # threshold setting, which edits override.battery.charge.low, works on the Bluetooth path too.
+    $newConfig = @"
 [ecoflow]
     driver = dummy-ups
     port = ecoflow_ble@127.0.0.1:3494
     mode = repeater
     repeater_disable_strict_start
-    desc = "EcoFlow DELTA 3 Plus over Bluetooth"
+    desc = "EcoFlow $modelName over Bluetooth"
     pollinterval = 2
-'@
+    ignorelb
+    override.battery.charge.low = $LowBatteryPercent
+    override.battery.runtime.low = 0
+"@
     $changedConfig = $true
     Set-Content -LiteralPath $nutConfig -Value $newConfig -Encoding ASCII
     Restart-Service -Name $serviceName
@@ -145,7 +193,7 @@ try {
     if (-not $verified) { throw 'NUT did not publish live Bluetooth telemetry after the switch.' }
     Write-Output 'SUCCESS: NUT is publishing live Bluetooth data. EcoFlowBLE starts at boot as SYSTEM.'
     $query | Where-Object { $_ -match '^(battery\.|ups\.status|ups\.realpower|input\.realpower|driver\.name)' } | Write-Output
-    @{Installed=(Get-Date).ToString('o');Backup=$backup;Task=$taskName;Transport='Bluetooth LE';LowBatteryPercent=15} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installRoot 'installation.json')
+    @{Installed=(Get-Date).ToString('o');Backup=$backup;Task=$taskName;Transport='Bluetooth LE';Model=$modelName;LowBatteryPercent=$LowBatteryPercent} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $installRoot 'installation.json')
     # The machine-scope copy can be decrypted by any process on this PC; only the protected install keeps one.
     Remove-Item -LiteralPath (Join-Path $sourceRoot 'machine-user-id.dpapi') -Force -ErrorAction SilentlyContinue
 } catch {
