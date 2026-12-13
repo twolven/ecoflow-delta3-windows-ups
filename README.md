@@ -62,6 +62,12 @@ a click (select `EF-UPS-DELTA 3 Plus (Interface 0)` → *Replace Driver* → Win
 Tools` service, verifies it reads the battery, builds `NutTray.exe` from source with the C# compiler that
 ships in Windows, registers it as a logon task, and flips the taskbar "always show" switch.
 
+**Re-running** is safe: the installer stops the NUT service while it rewrites the config, then starts it again,
+and it keeps your settings: the `SHUTDOWNCMD` line in `upsmon.conf` (shutdown on/off and countdown from the tray)
+and the existing `override.battery.charge.low` unless you pass `-LowBatteryPercent`. If `ups.conf` is already the
+Bluetooth config from `ble\Install-EcoFlowBLE.ps1`, it is left as it is and no USB step is attempted. Use 64-bit
+PowerShell and a real folder for `-InstallDir` (not a drive root).
+
 **Interface 0 only.** Interfaces 1/2 are the serial port; leave them on `usbser` if you ever want Power Manager.
 Firmware that exposes a single interface (no `MI_00` child) is handled too: Zadig then lists the device without
 the "(Interface 0)" suffix and the driver goes on the device itself.
@@ -91,7 +97,7 @@ Use `-RestoreHidDriver` after an EcoFlow firmware update to check whether the na
 ## Layout
 
 ```
-Install.ps1                 one-shot installer (idempotent)
+Install.ps1                 one-shot installer (re-run keeps your shutdown command and low-battery threshold)
 Uninstall.ps1
 ble/                        optional Bluetooth bridge (no USB needed; supported-model table in ble/models.py)
 tray/NutTray.cs             tray app — single C# file, built by the installer with csc.exe

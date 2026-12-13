@@ -7,6 +7,12 @@
 [CmdletBinding()]
 param([string]$InstallDir = 'C:\NUT', [switch]$RestoreHidDriver, [switch]$Purge)
 $ErrorActionPreference = 'Continue'
+# Wait-NutStopped matches processes by their path: it needs an absolute folder (not a drive root) and 64-bit
+# PowerShell (32-bit cannot read the paths of 64-bit processes).
+if (-not [Environment]::Is64BitProcess) { throw 'Run this from 64-bit PowerShell (32-bit PowerShell cannot see the paths of 64-bit NUT processes).' }
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+if (($InstallDir.TrimEnd('\') + '\') -eq [IO.Path]::GetPathRoot($InstallDir)) { throw "-InstallDir must be a folder, not a drive root ($InstallDir)." }
+$InstallDir = $InstallDir.TrimEnd('\')
 
 # Wait until no process runs from under $Dir (NutTray excluded: it holds nothing in bin\). After the timeout,
 # stop only those specific PIDs. Returns whatever is still running afterwards.
@@ -53,14 +59,25 @@ if ($RestoreHidDriver) {
         $_.InstanceId -like 'USB\VID_3746&PID_FFFF&MI_00\*' -or
         ($_.InstanceId -like 'USB\VID_3746&PID_FFFF\*' -and
          (Get-PnpDeviceProperty -InstanceId $_.InstanceId -KeyName DEVPKEY_Device_Service -ErrorAction SilentlyContinue).Data -ne 'usbccgp') })
+    # Only the driver packages actually bound to the EcoFlow, and only if Zadig (provider libwdi) made them.
+    # Collect them before the devices are removed. Other libwdi packages on this PC are never touched.
+    $boundInfs = @{}
+    foreach ($d in $targets) {
+        $inf = [string](Get-PnpDeviceProperty -InstanceId $d.InstanceId -KeyName DEVPKEY_Device_DriverInfPath -ErrorAction SilentlyContinue).Data
+        if ($inf -match '^oem\d+\.inf$') { $boundInfs[$inf.ToLowerInvariant()] = $true }
+    }
     foreach ($d in $targets) {
         pnputil /remove-device "$($d.InstanceId)" | Out-Null
     }
-    $blocks = (pnputil /enum-drivers) -join "`n" -split "`n(?=Published Name)"
-    foreach ($b in $blocks) {
-        if ($b -match 'libwdi' -or $b -match 'EF-UPS') {
-            $inf = [regex]::Match($b, 'oem\d+\.inf').Value
-            if ($inf) { pnputil /delete-driver $inf /uninstall /force | Out-Null; Write-Host "removed driver package $inf" }
+    # pnputil prints one block per package, separated by a blank line; labels are localized, so match by value.
+    $blocks = ((pnputil /enum-drivers) -join "`n") -split "`n\s*`n"
+    foreach ($inf in $boundInfs.Keys) {
+        $block = $blocks | Where-Object { [regex]::Match($_, 'oem\d+\.inf', 'IgnoreCase').Value -eq $inf } | Select-Object -First 1
+        if ($block -and $block -match '(?im)^[^:\r\n]+:\s*libwdi\s*$') {
+            pnputil /delete-driver $inf /uninstall /force | Out-Null
+            Write-Host "removed driver package $inf (provider libwdi)"
+        } else {
+            Write-Host "left driver package $inf alone: its provider is not libwdi (not made by Zadig)" -ForegroundColor Yellow
         }
     }
     pnputil /scan-devices | Out-Null

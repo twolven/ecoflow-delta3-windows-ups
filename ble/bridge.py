@@ -210,7 +210,8 @@ class Telemetry:
         """Write firmware-fields.json when the per-connection union of field names grows.
 
         Partial uploads (a subset of names already seen) cause no rewrite. The file holds the latest value
-        of every name seen so far on this connection.
+        of every name seen so far, but values are only refreshed in the file when a new field name appears
+        (it is a field-name diagnostic, not a live view; see health.json / bridge.log for values).
         """
         names = frozenset(diagnostic)
         if self.firmware_fields is not None and names <= self.firmware_fields:
