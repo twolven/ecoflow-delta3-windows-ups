@@ -6,11 +6,15 @@
 
 .DESCRIPTION
   Steps (each is idempotent; re-run freely):
+    0. Check the EcoFlow is present on USB (skipped with -NoUsb).
     1. Download the NUT for Windows release and unpack it to -InstallDir (default C:\NUT).
     2. Write NUT config (standalone, upsd on 127.0.0.1 only, random upsmon password).
-    3. Bind the WinUSB driver to the UPS's HID interface (Interface 0) with Zadig — ONE manual click.
-    4. Install + start the "Network UPS Tools" service and verify it reads the battery.
-    5. Install the tray icon (tray\NutTray.ps1) as a logon task and start it.
+    3. Bind the WinUSB driver to the UPS's HID interface (Interface 0) with Zadig - ONE manual click
+       (skipped with -NoUsb).
+    4. Install + start the "Network UPS Tools" service and verify it reads the battery (verification is
+       skipped with -NoUsb).
+    5. Install the tray icon (tray\NutTray.cs, built with the csc.exe that ships in Windows) as a logon task
+       and start it.
 
   Must be run elevated (service install, driver install).
 
@@ -25,6 +29,11 @@
   Skip the driver step (already done, or you did it by hand).
 .PARAMETER NoTray
   Don't install the tray icon.
+.PARAMETER NoUsb
+  For a unit whose USB link is dead and that will be monitored over Bluetooth instead: skip the USB
+  detection and the Zadig driver step, and skip the upsc check (the USB driver has no device to read, so
+  it reports no data). NUT, its config, the service and the tray are still installed. Next step:
+  ble\Install-EcoFlowBLE.ps1, which switches the config to the Bluetooth bridge.
 #>
 [CmdletBinding()]
 param(
@@ -32,9 +41,14 @@ param(
     [string]$NutVersion = '2.8.5',
     [ValidateRange(5, 90)][int]$LowBatteryPercent = 15,
     [switch]$SkipZadig,
-    [switch]$NoTray
+    [switch]$NoTray,
+    [switch]$NoUsb
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 on older Windows 10 may default to TLS 1.0/1.1, which api.github.com rejects.
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+# 5.1's progress bar makes Invoke-WebRequest extremely slow.
+$ProgressPreference = 'SilentlyContinue'
 $VidPid = 'VID_3746&PID_FFFF'
 $UpsName = 'ecoflow'
 
@@ -42,26 +56,76 @@ function Step($m) { Write-Host "`n==> $m" -ForegroundColor Cyan }
 function Ok($m)   { Write-Host "    $m" -ForegroundColor Green }
 function Warn($m) { Write-Host "    $m" -ForegroundColor Yellow }
 
+# Random alphanumeric string from the OS CSPRNG (rejection sampling: 248 = 4 x 62, so no modulo bias).
+function New-RandomPassword([int]$Length = 24) {
+    $alphabet = [char[]]'0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $byte = New-Object byte[] 1
+        $text = New-Object Text.StringBuilder
+        while ($text.Length -lt $Length) {
+            $rng.GetBytes($byte)
+            if ($byte[0] -lt 248) { [void]$text.Append($alphabet[$byte[0] % 62]) }
+        }
+        return $text.ToString()
+    } finally { $rng.Dispose() }
+}
+
+# Wait until no process runs from under $Dir (NutTray excluded: it holds nothing in bin\). After the timeout,
+# stop only those specific PIDs. Returns whatever is still running afterwards.
+function Wait-NutStopped([string]$Dir, [int]$Seconds = 30) {
+    $prefix = [IO.Path]::GetFullPath($Dir).TrimEnd('\') + '\'
+    $running = {
+        $ErrorActionPreference = 'SilentlyContinue'
+        @(Get-Process | Where-Object { $_.Name -ne 'NutTray' -and $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) })
+    }
+    $deadline = (Get-Date).AddSeconds($Seconds)
+    do {
+        $left = & $running
+        if ($left.Count -eq 0) { return @() }
+        Start-Sleep -Seconds 1
+    } while ((Get-Date) -lt $deadline)
+    foreach ($p in $left) {
+        Write-Host "    still running after $Seconds s, stopping PID $($p.Id) ($($p.Name))" -ForegroundColor Yellow
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Seconds 2
+    return (& $running)
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
 if (-not $isAdmin) { throw 'Run this from an elevated PowerShell (service + driver install need it).' }
 
 # ---------------------------------------------------------------- 0. is the UPS even here?
-Step "Looking for the EcoFlow on USB ($VidPid)"
-$root = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\$VidPid\*" } | Select-Object -First 1
-if (-not $root) { throw "No EcoFlow (USB\$VidPid) present. Plug the USB-C 'HID' port into this PC with a DATA cable and re-run." }
-$hidIf = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\$VidPid&MI_00\*" } | Select-Object -First 1
-$desc = (Get-PnpDeviceProperty -InstanceId $root.InstanceId -KeyName DEVPKEY_Device_BusReportedDeviceDesc).Data
-Ok "Found: $desc ($($root.InstanceId))"
-if ($hidIf) {
-    $svc = (Get-PnpDeviceProperty -InstanceId $hidIf.InstanceId -KeyName DEVPKEY_Device_Service).Data
-    $prob = (Get-PnpDeviceProperty -InstanceId $hidIf.InstanceId -KeyName DEVPKEY_Device_ProblemCode).Data
-    Ok "HID interface: driver=$svc problem=$prob"
-    if ($svc -eq 'HidUsb' -and $prob -eq 0) {
-        Warn "Interface 0 is running under Windows' own HID stack with no error — your firmware may not have the bug."
-        Warn "Check Device Manager > Batteries for 'HID UPS Battery' before continuing; if it is there you don't need this."
-    }
+$desc = 'EcoFlow'
+$iface = $null          # the device the driver is bound to: the MI_00 child if there is one, else the root device
+if ($NoUsb) {
+    Warn '-NoUsb: skipping USB detection and the driver step. Continue with ble\Install-EcoFlowBLE.ps1 afterwards.'
 } else {
-    Warn 'No MI_00 child found — single-interface firmware? Continuing anyway.'
+    Step "Looking for the EcoFlow on USB ($VidPid)"
+    $root = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\$VidPid\*" } | Select-Object -First 1
+    if (-not $root) { throw "No EcoFlow (USB\$VidPid) present. Plug the USB-C 'HID' port into this PC with a DATA cable and re-run (or use -NoUsb to set up for Bluetooth)." }
+    $hidIf = Get-PnpDevice -PresentOnly | Where-Object { $_.InstanceId -like "USB\$VidPid&MI_00\*" } | Select-Object -First 1
+    $desc = (Get-PnpDeviceProperty -InstanceId $root.InstanceId -KeyName DEVPKEY_Device_BusReportedDeviceDesc).Data
+    Ok "Found: $desc ($($root.InstanceId))"
+    if ($hidIf) {
+        $iface = $hidIf
+        $svc = (Get-PnpDeviceProperty -InstanceId $iface.InstanceId -KeyName DEVPKEY_Device_Service).Data
+        $prob = (Get-PnpDeviceProperty -InstanceId $iface.InstanceId -KeyName DEVPKEY_Device_ProblemCode).Data
+        Ok "HID interface: driver=$svc problem=$prob"
+        if ($svc -eq 'HidUsb' -and $prob -eq 0) {
+            Warn "Interface 0 is running under Windows' own HID stack with no error - your firmware may not have the bug."
+            Warn "Check Device Manager > Batteries for 'HID UPS Battery' before continuing; if it is there you don't need this."
+        }
+    } else {
+        # Single-interface firmware: the root device itself is the HID interface, so that is what gets the driver.
+        $rootService = (Get-PnpDeviceProperty -InstanceId $root.InstanceId -KeyName DEVPKEY_Device_Service).Data
+        if ($rootService -eq 'usbccgp') {
+            throw "The EcoFlow is a composite device (driver usbccgp) but has no MI_00 child, so there is no HID interface to bind. Binding WinUSB to the whole composite device would break it. Unplug and replug the cable and re-run; if it persists, run docs\Dump-UsbDescriptors.ps1 and open an issue."
+        }
+        $iface = $root
+        Warn 'No MI_00 child found - single-interface firmware? Using the device itself as the HID interface.'
+    }
 }
 
 # ---------------------------------------------------------------- 1. NUT
@@ -70,16 +134,29 @@ if (Test-Path "$InstallDir\bin\usbhid-ups.exe") {
     Ok "already installed: $(& "$InstallDir\bin\usbhid-ups.exe" -V 2>&1 | Select-Object -First 1)"
 } else {
     $rel = Invoke-RestMethod "https://api.github.com/repos/networkupstools/nut/releases/tags/v$NutVersion"
-    $asset = $rel.assets | Where-Object { $_.name -like 'NUT-for-Windows-x86_64-RELEASE-*.7z' } |
-             Sort-Object name -Descending | Select-Object -First 1     # prefers the "-fixNSS" respin if present
+    $assets = @($rel.assets | Where-Object { $_.name -like 'NUT-for-Windows-x86_64-RELEASE-*.7z' })
+    # Prefer the "-fixNSS" respin if the release has one, else the highest name.
+    $asset = $assets | Where-Object { $_.name -like '*fixNSS*' } | Sort-Object { $_.name } -Descending | Select-Object -First 1
+    if (-not $asset) { $asset = $assets | Sort-Object { $_.name } -Descending | Select-Object -First 1 }
     if (-not $asset) { throw "No NUT-for-Windows asset on release v$NutVersion" }
     $tmp = Join-Path $env:TEMP "nut-$NutVersion"
     New-Item -ItemType Directory -Force $tmp | Out-Null
     $7z = @("$env:ProgramFiles\7-Zip\7z.exe", "$env:LOCALAPPDATA\Programs\7-Zip\7z.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $7z) { throw '7-Zip is required to unpack the NUT release (winget install 7zip.7zip).' }
+    $tar = "$env:WINDIR\System32\tar.exe"     # Windows 11 23H2+ ships a libarchive tar that reads .7z
     Write-Host "    downloading $($asset.name) ($([math]::Round($asset.size/1MB)) MB)"
     Invoke-WebRequest $asset.browser_download_url -OutFile "$tmp\nut.7z"
-    & $7z x "$tmp\nut.7z" -o"$tmp\x" -y | Out-Null
+    if (Test-Path "$tmp\x") { Remove-Item "$tmp\x" -Recurse -Force }
+    $extracted = $false
+    if ($7z) {
+        & $7z x "$tmp\nut.7z" "-o$tmp\x" -y | Out-Null
+        if ($LASTEXITCODE -eq 0) { $extracted = $true } else { Warn "7-Zip failed (exit $LASTEXITCODE)." }
+    }
+    if (-not $extracted -and (Test-Path $tar)) {
+        New-Item -ItemType Directory -Force "$tmp\x" | Out-Null
+        & $tar -xf "$tmp\nut.7z" -C "$tmp\x"
+        if ($LASTEXITCODE -eq 0) { $extracted = $true } else { Warn "Windows tar failed (exit $LASTEXITCODE)." }
+    }
+    if (-not $extracted) { throw 'Could not unpack the NUT release: install 7-Zip (winget install 7zip.7zip), or use Windows 11 23H2+ whose built-in tar reads .7z.' }
     $mingw = Get-ChildItem "$tmp\x" -Recurse -Directory -Filter mingw64 | Select-Object -First 1
     if (-not $mingw) { throw 'mingw64 directory not found inside the NUT archive' }
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
@@ -90,9 +167,36 @@ if (Test-Path "$InstallDir\bin\usbhid-ups.exe") {
 # ---------------------------------------------------------------- 2. config
 Step 'NUT configuration'
 $etc = "$InstallDir\etc"
-$pw = -join ((48..57 + 65..90 + 97..122) | Get-Random -Count 24 | ForEach-Object { [char]$_ })
+$pw = New-RandomPassword 24
+# On a re-run the service holds files in etc\ and bin\ open: stop it (and only processes running from
+# $InstallDir) before writing. Step 4 starts it again.
+if (Test-Path "$InstallDir\bin\nut.exe") {
+    Write-Host '    making sure NUT is stopped before writing its config'
+    & "$InstallDir\bin\nut.exe" stop | Out-Null
+    $left = @(Wait-NutStopped $InstallDir 30)
+    if ($left.Count -gt 0) { throw "NUT processes still running from ${InstallDir}: $(($left | ForEach-Object { "$($_.Name) ($($_.Id))" }) -join ', ')" }
+}
 Set-Content "$etc\nut.conf" "MODE=standalone`n"
-Set-Content "$etc\ups.conf" @"
+# A re-run after ble\Install-EcoFlowBLE.ps1 must not swap the Bluetooth config back to the USB driver.
+$keepBleConfig = $false
+if (Test-Path "$etc\ups.conf") {
+    $existingUpsConf = Get-Content "$etc\ups.conf" -Raw
+    if ($existingUpsConf -match '(?m)^\s*driver\s*=\s*dummy-ups' -and $existingUpsConf -match 'ecoflow_ble@') { $keepBleConfig = $true }
+}
+if ($keepBleConfig) {
+    Warn 'ups.conf is the Bluetooth (dummy-ups) config from ble\Install-EcoFlowBLE.ps1 - keeping it.'
+    if ($PSBoundParameters.ContainsKey('LowBatteryPercent')) {
+        $rx = '(?m)^(\s*override\.battery\.charge\.low\s*=\s*)\d+'
+        if ($existingUpsConf -match $rx) {
+            $updated = [regex]::Replace($existingUpsConf, $rx, { param($m) $m.Groups[1].Value + $LowBatteryPercent })
+            Set-Content "$etc\ups.conf" $updated
+            Ok "updated override.battery.charge.low to $LowBatteryPercent in the Bluetooth config (the bridge's own low-battery.txt is unchanged)"
+        } else {
+            Warn "no override.battery.charge.low line in the Bluetooth config to update; edit $etc\ups.conf by hand."
+        }
+    }
+}
+if (-not $keepBleConfig) { Set-Content "$etc\ups.conf" @"
 [$UpsName]
     driver = usbhid-ups
     port = auto
@@ -104,7 +208,7 @@ Set-Content "$etc\ups.conf" @"
     ignorelb
     override.battery.charge.low = $LowBatteryPercent
     override.battery.runtime.low = 0
-"@
+"@ }
 Set-Content "$etc\upsd.conf" "LISTEN 127.0.0.1 3493`n"
 Set-Content "$etc\upsd.users" @"
 [monuser]
@@ -124,12 +228,15 @@ RBWARNTIME 43200
 NOCOMMWARNTIME 300
 FINALDELAY 5
 "@
-Ok "wrote nut.conf ups.conf upsd.conf upsd.users upsmon.conf (LB at $LowBatteryPercent%)"
+if ($keepBleConfig) { Ok 'wrote nut.conf upsd.conf upsd.users upsmon.conf (ups.conf: Bluetooth config kept)' }
+else { Ok "wrote nut.conf ups.conf upsd.conf upsd.users upsmon.conf (LB at $LowBatteryPercent%)" }
 
 # ---------------------------------------------------------------- 3. WinUSB on Interface 0
-Step 'Driver for the HID interface (Interface 0)'
-$svcNow = if ($hidIf) { (Get-PnpDeviceProperty -InstanceId $hidIf.InstanceId -KeyName DEVPKEY_Device_Service).Data } else { '' }
-if ($svcNow -in 'WinUSB', 'libusbK', 'libusb0') {
+Step 'Driver for the HID interface'
+$svcNow = if ($iface) { (Get-PnpDeviceProperty -InstanceId $iface.InstanceId -KeyName DEVPKEY_Device_Service).Data } else { '' }
+if ($NoUsb) {
+    Warn '-NoUsb: driver step skipped.'
+} elseif ($svcNow -in 'WinUSB', 'libusbK', 'libusb0') {
     Ok "already bound to $svcNow"
 } elseif ($SkipZadig) {
     Warn "-SkipZadig given; interface is on '$svcNow'. usbhid-ups will not be able to open it until it is on WinUSB."
@@ -143,27 +250,37 @@ if ($svcNow -in 'WinUSB', 'libusbK', 'libusb0') {
     Set-Content "$tmp\zadig.ini" "[general]`nadvanced_mode = false`nexit_on_success = true`n[device]`nlist_all = true`ninclude_hubs = false`ntrim_whitespaces = true`n[driver]`ndefault_driver = 0`n"
     Write-Host ''
     Write-Host '    Zadig will open. In it:' -ForegroundColor Yellow
-    Write-Host "      1. Dropdown -> '$desc (Interface 0)'   (NOT Interface 1/2 - those are the serial port)" -ForegroundColor Yellow
+    if ($hidIf) {
+        Write-Host "      1. Dropdown -> '$desc (Interface 0)'   (NOT Interface 1/2 - those are the serial port)" -ForegroundColor Yellow
+    } else {
+        Write-Host "      1. Dropdown -> '$desc'   (this firmware has a single interface)" -ForegroundColor Yellow
+    }
     Write-Host '      2. Target driver should read WinUSB -> click "Replace Driver"' -ForegroundColor Yellow
     Write-Host '    It closes itself on success.' -ForegroundColor Yellow
     Start-Process "$tmp\zadig.exe" -WorkingDirectory $tmp -Wait
-    $svcNow = (Get-PnpDeviceProperty -InstanceId $hidIf.InstanceId -KeyName DEVPKEY_Device_Service).Data
-    if ($svcNow -ne 'WinUSB') { throw "Interface 0 is on '$svcNow', not WinUSB. Re-run Zadig and pick Interface 0." }
-    Ok 'Interface 0 -> WinUSB'
+    $svcNow = (Get-PnpDeviceProperty -InstanceId $iface.InstanceId -KeyName DEVPKEY_Device_Service).Data
+    $which = if ($hidIf) { 'Interface 0' } else { 'The device' }
+    if ($svcNow -ne 'WinUSB') { throw "$which is on '$svcNow', not WinUSB. Re-run Zadig and pick the right entry." }
+    Ok "$which -> WinUSB"
 }
 
 # ---------------------------------------------------------------- 4. service
 Step 'NUT service'
 & "$InstallDir\bin\nut.exe" restart | Out-Null
-Start-Sleep 8
-$vars = & "$InstallDir\bin\upsc.exe" "$UpsName@127.0.0.1" 2>$null
-if (-not ($vars -match '^ups\.status:')) {
-    Write-Host ($vars -join "`n")
-    throw 'upsd is up but the driver is not reporting. Check: usbhid-ups.exe -a ecoflow -DD'
+if ($NoUsb) {
+    Warn '-NoUsb: not verifying with upsc. The USB driver has no device to read, so NUT reports no data until the'
+    Warn "Bluetooth bridge is installed. Next step: ble\Install-EcoFlowBLE.ps1 (see ble\README.md; pass -NutDir '$InstallDir' if not C:\NUT)."
+} else {
+    Start-Sleep 8
+    $vars = & "$InstallDir\bin\upsc.exe" "$UpsName@127.0.0.1" 2>$null
+    if (-not ($vars -match '^ups\.status:')) {
+        Write-Host ($vars -join "`n")
+        throw 'upsd is up but the driver is not reporting. Check: usbhid-ups.exe -a ecoflow -DD'
+    }
+    $status = ($vars | Select-String '^ups\.status: (.*)').Matches[0].Groups[1].Value
+    $charge = ($vars | Select-String '^battery\.charge: (.*)').Matches[0].Groups[1].Value
+    Ok "service running - ups.status=$status battery.charge=$charge%"
 }
-$status = ($vars | Select-String '^ups\.status: (.*)').Matches[0].Groups[1].Value
-$charge = ($vars | Select-String '^battery\.charge: (.*)').Matches[0].Groups[1].Value
-Ok "service running — ups.status=$status battery.charge=$charge%"
 
 # ---------------------------------------------------------------- 5. tray
 if (-not $NoTray) {
@@ -174,7 +291,7 @@ if (-not $NoTray) {
     $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc (needs .NET Framework 4.x, present on all supported Windows)." }
     Get-Process NutTray -ErrorAction SilentlyContinue | Stop-Process -Force
-    & $csc /nologo /target:winexe /out:"$trayDir\NutTray.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll "$PSScriptRoot\tray\NutTray.cs"
+    & $csc /nologo /target:winexe "/out:$trayDir\NutTray.exe" /r:System.Drawing.dll /r:System.Windows.Forms.dll "$PSScriptRoot\tray\NutTray.cs"
     if ($LASTEXITCODE -ne 0) { throw 'NutTray.cs failed to compile' }
     Ok "built $trayDir\NutTray.exe"
 
@@ -206,4 +323,8 @@ if (-not $NoTray) {
 }
 
 Write-Host ''
-Write-Host "Done. Query any time:  $InstallDir\bin\upsc.exe $UpsName@127.0.0.1" -ForegroundColor Green
+if ($NoUsb) {
+    Write-Host 'Done (no USB). Next: ble\Install-EcoFlowBLE.ps1 to monitor over Bluetooth.' -ForegroundColor Green
+} else {
+    Write-Host "Done. Query any time:  `"$InstallDir\bin\upsc.exe`" $UpsName@127.0.0.1" -ForegroundColor Green
+}

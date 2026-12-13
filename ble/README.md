@@ -14,6 +14,26 @@ Built on [rabits/ha-ef-ble](https://github.com/rabits/ha-ef-ble) (`eflib`, Apach
 pinned to a known-good commit. The bridge has run against a DELTA 3 Plus; see
 [What has not been tested](#what-has-not-been-tested).
 
+## Supported models
+
+The model is picked from the 4-character serial prefix (`scan.py` prints it; `bridge.py --model` prints the
+name for the configured serial). All of these share eflib's `Delta3Base` telemetry parser, so the bridge reads
+them the same way. The table lives in [`models.py`](models.py).
+
+| Model | Serial prefix | Status |
+|---|---|---|
+| DELTA 3 Plus | `P351` | **Tested on real hardware** |
+| DELTA 3 Classic | `P321`, `P322` | should work, untested; please open an issue |
+| DELTA 3 | `P231` | should work, untested; please open an issue |
+| DELTA 3 Air | `PR11`, `PR12`, `PR21` | should work, untested; please open an issue |
+| DELTA 3 Max | `D3N1` | should work, untested; please open an issue |
+| DELTA 3 Max Plus | `D3M1` | should work, untested; please open an issue |
+| DELTA 3 Ultra | `D751` | should work, untested; please open an issue |
+| DELTA 3 Ultra Plus | `D511` | should work, untested; please open an issue |
+
+Any other prefix is refused: `scan.py --save`, the installer and the bridge all stop with a message listing the
+supported models.
+
 ## Safety properties
 
 - **Read-only.** Config writes, output control, clock sync and NUT instant commands are all blocked; the local
@@ -27,18 +47,29 @@ pinned to a known-good commit. The bridge has run against a DELTA 3 Plus; see
   otherwise the status is unavailable. An explicit fresh plug flag wins if the firmware sends one.
   The flip side: during a real outage with less than 10 W of total output (PC asleep or off), the bridge
   reports stale data, not `OB`, so NUT sees lost communication instead of an outage.
-- **Low battery is fixed at 15 %** while on battery: the bridge itself raises `LB` and reports
-  `battery.charge.low = 15`. The main installer's `-LowBatteryPercent` and the tray's threshold setting are not
-  carried over to the Bluetooth path (this installer rewrites `ups.conf` without them); change the `15`s in
-  `bridge.py` if you need another value. NUT's own `upsmon` shutdown rules then apply as before.
+- **Low battery threshold** (default 15 %): the bridge raises `LB` while on battery (charge <= threshold) and reports
+  `battery.charge.low` from `low-battery.txt` next to `bridge.py` (integer 5-90; anything else is ignored with a
+  warning and 15 is used). The installer writes that file, taking the value from `-LowBatteryPercent`, else from
+  `override.battery.charge.low` in the existing `ups.conf` (what the main installer or the tray set), else 15.
+  It also writes `ignorelb`, `override.battery.charge.low` and `override.battery.runtime.low = 0` into the new
+  `ups.conf`, so NUT itself applies the threshold and the tray's Settings dialog keeps working: it edits
+  `override.battery.charge.low` and restarts the service. **Changing it from the tray changes NUT's value only;**
+  the bridge's own `LB` stays at the `low-battery.txt` value until you edit that file (in
+  `C:\ProgramData\EcoFlowBLE`, as Administrator) and restart the `EcoFlowBLE` task. With `ignorelb` NUT disregards
+  the bridge's `LB` flag and computes its own: it flags `LB` whenever charge is **below** the threshold (strict
+  `<`), **even on mains** (`OL LB`). That is harmless: `upsmon` only shuts the PC down on `OB` + `LB` together, and
+  the tray only shows its low-battery toast in that case. The tray value is the one that decides shutdown.
+  The `ignorelb` + `override` behaviour of `dummy-ups` in repeater mode, including `OL LB` and the strict
+  comparison, was verified with NUT 2.8.5 (see [What has not been tested](#what-has-not-been-tested)). NUT's own `upsmon` shutdown rules then apply as before.
 
 ## Install (Windows 10/11, elevated PowerShell)
 
 Prerequisites:
 
-- The main [`Install.ps1`](../Install.ps1) has completed **with its defaults** (`C:\NUT`, UPS name `ecoflow`),
-  so the `Network UPS Tools` service and `upsmon` are set up. That installer needs a working USB link once;
-  this one then only replaces `ups.conf`. Paths and the UPS name are hard-coded here.
+- The main [`Install.ps1`](../Install.ps1) has completed (UPS name `ecoflow`), so the `Network UPS Tools`
+  service and `upsmon` are set up. It no longer needs a working USB link: if yours is dead, run
+  `Install.ps1 -NoUsb`, which installs NUT without the driver step. This installer then only replaces
+  `ups.conf`. For a non-default NUT folder pass `-NutDir D:\NUT`; the UPS name is hard-coded.
 - A Bluetooth LE adapter, and [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv`).
 - Close the EcoFlow phone app first — the unit accepts **one** BLE connection.
 
@@ -51,7 +82,7 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-lock.txt
 .venv\Scripts\python.exe scan.py --save        # finds your unit, writes serial.txt
 .venv\Scripts\python.exe setup_login.py        # prints a local URL: open it and save your EcoFlow user ID
 .venv\Scripts\python.exe stage_machine.py      # re-encrypts it for the SYSTEM service
-.\Install-EcoFlowBLE.ps1
+.\Install-EcoFlowBLE.ps1                       # -NutDir D:\NUT  -LowBatteryPercent 20
 ```
 
 `Install-EcoFlowBLE.ps1` copies a private runtime to `C:\ProgramData\EcoFlowBLE` (owned by Administrators,
@@ -84,18 +115,25 @@ directly avoids it. Nothing from your account is in this repository.
 
 | | |
 |---|---|
-| `bridge.py` | BLE client + loopback NUT source; `--probe` runs two test cycles |
-| `scan.py` | lists EcoFlow units, `--save` stores the serial in `serial.txt` |
+| `bridge.py` | BLE client + loopback NUT source; `--probe` runs two test cycles, `--model` prints the model name |
+| `models.py` | supported-model table: serial prefix -> eflib device class + display name |
+| `scan.py` | lists EcoFlow units with their model, `--save` stores the serial in `serial.txt` (refuses unsupported models) |
 | `setup_login.py`, `secure_store.py`, `stage_machine.py` | one-time account-ID setup, DPAPI storage |
 | `Install-EcoFlowBLE.ps1` | installer with probe, cutover and rollback |
 | `test_bridge.py` | safety tests: `python -m unittest test_bridge` (NUT round-trip tests skip without `C:\NUT`) |
 
-Runtime state: `health.json` and a rotating `bridge.log` in `C:\ProgramData\EcoFlowBLE`.
+Runtime state in `C:\ProgramData\EcoFlowBLE`: `low-battery.txt` (threshold), `health.json` (rewritten only when the
+connection state or freshness changes, else every 30 s, to spare the SSD), `firmware-fields.json` (diagnostic,
+rewritten only when a new field name appears during a connection) and a rotating `bridge.log`.
 
 ## Tray fix
 
 The tray in `../tray/NutTray.cs` now parses `battery.charge` as a decimal. The bridge reports values like
 `88.61`, which the old integer parser rejected, showing `--` / −1 % despite live data.
+
+It also retries a failed poll after 2, 4, 8 and 16 s (tooltip: "reconnecting… (retry n/4)") before showing
+"Lost contact", so a Bluetooth reconnect or NUT service restart no longer raises a false alarm; a real loss is
+reported after up to ~45 s. The tooltip text is truncated at 63 characters, the most .NET Framework allows.
 
 ## What has not been tested
 
@@ -106,7 +144,15 @@ The tray in `../tray/NutTray.cs` now parses `battery.charge` as a decimal. The b
   original cutover the `Network UPS Tools` service hung in `STOP_PENDING` on restart and had to be recovered by
   hand; if `Restart-Service` stalls, end the NUT processes and start the service again.
 - `scan.py --save` in its published form (the original only looked for one known serial).
-- Other EcoFlow models. The bridge uses `eflib`'s DELTA 3 Plus device class only.
+- Any model other than the DELTA 3 Plus (`P351`): the others in [Supported models](#supported-models) share the
+  same parser by construction (checked against the vendored `eflib` source and unit tests), but none has been
+  connected to real hardware.
+- The tray's retry/backoff was compiled and reviewed, not exercised against a live outage.
+- What *was* checked on the NUT side: with `NUT for Windows 2.8.5`, a throwaway `dummy-ups` in repeater mode with
+  `ignorelb` and `override.battery.charge.low = 25` reported `LB` for an upstream status of `OB` at 20 % and no
+  `LB` at 30 % (unit test `DummyUpsLowBatteryOverrideTests`). It ran as a plain user process fed by the bridge's
+  NUT source; `upsd` could not be run next to the installed service for this (its control pipe name is fixed),
+  so the values were read from the driver's output, not through `upsd`.
 
 ## Caveats
 

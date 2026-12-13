@@ -35,7 +35,9 @@ had an `EcoFlow HID` subdriver since 2.8.5) read it, and draw our own icon.
 
 - **Tray icon**: bold percentage + status bar (green = on line, orange + dot = on battery, red = low, grey = no
   data), pinned to the always-visible area. Hover for status, double-click for details.
-- **Notifications** on power lost / restored / low battery / lost contact.
+- **Notifications** on power lost / restored / low battery / lost contact. A failed poll is retried after
+  2, 4, 8 and 16 s first, so a brief service restart or Bluetooth reconnect does not raise "Lost contact"
+  (a real loss is reported after up to ~45 s).
 - **Automatic shutdown** at a configurable charge % (the EcoFlow reports its own low-battery threshold as
   **0 %**, i.e. never — this repo overrides it, default 15 %).
 - **Settings dialog** (right-click → Settings…): threshold, shutdown on/off, countdown, poll interval,
@@ -44,14 +46,15 @@ had an `EcoFlow HID` subdriver since 2.8.5) read it, and draw our own icon.
 
 ## Install
 
-Requirements: Windows 10/11 x64, [7-Zip](https://7-zip.org) (`winget install 7zip.7zip`), a USB **data** cable
-from the EcoFlow's USB-C *HID* port to the PC.
+Requirements: Windows 10/11 x64, [7-Zip](https://7-zip.org) (`winget install 7zip.7zip`) **or** Windows 11
+23H2+ (its built-in `tar` can unpack the `.7z`), a USB **data** cable from the EcoFlow's USB-C *HID* port to
+the PC (not needed with `-NoUsb`, below).
 
 ```powershell
 # elevated PowerShell
 git clone https://github.com/twolven/ecoflow-delta3-windows-ups
 cd ecoflow-delta3-windows-ups
-.\Install.ps1                      # -LowBatteryPercent 20  -InstallDir D:\NUT  -NoTray  -SkipZadig
+.\Install.ps1                      # -LowBatteryPercent 20  -InstallDir D:\NUT  -NoTray  -SkipZadig  -NoUsb
 ```
 
 The installer downloads NUT 2.8.5 for Windows, writes the config, opens **Zadig** for the one step that needs
@@ -60,12 +63,20 @@ Tools` service, verifies it reads the battery, builds `NutTray.exe` from source 
 ships in Windows, registers it as a logon task, and flips the taskbar "always show" switch.
 
 **Interface 0 only.** Interfaces 1/2 are the serial port; leave them on `usbser` if you ever want Power Manager.
+Firmware that exposes a single interface (no `MI_00` child) is handled too: Zadig then lists the device without
+the "(Interface 0)" suffix and the driver goes on the device itself.
+
+**`-NoUsb`** is for a unit whose USB link is already dead and that you will monitor over Bluetooth: it skips
+USB detection and the Zadig step, still installs NUT, the config, the service and the tray, and skips the
+`upsc` check (the USB driver finds no device, so NUT reports no data until the bridge is installed). Run
+[`ble\Install-EcoFlowBLE.ps1`](ble/README.md) next. With a custom `-InstallDir`, pass it as `-NutDir` there.
 
 ## USB link died? Use Bluetooth instead
 
 On some units the USB HID link drops out after a while and stays gone until a power cycle. [`ble/`](ble/) is a
 read-only Bluetooth LE bridge that feeds the same NUT service, so the tray, `upsmon` and `upsc` keep working
-without the USB cable. See [`ble/README.md`](ble/README.md).
+without the USB cable. If the USB link is already dead, run `Install.ps1 -NoUsb` first. See
+[`ble/README.md`](ble/README.md).
 
 ## Uninstall
 
@@ -82,7 +93,7 @@ Use `-RestoreHidDriver` after an EcoFlow firmware update to check whether the na
 ```
 Install.ps1                 one-shot installer (idempotent)
 Uninstall.ps1
-ble/                        optional Bluetooth bridge (no USB needed)
+ble/                        optional Bluetooth bridge (no USB needed; supported-model table in ble/models.py)
 tray/NutTray.cs             tray app — single C# file, built by the installer with csc.exe
 docs/Dump-UsbDescriptors.ps1  read a USB device's config/HID descriptors via the hub IOCTL (no admin, no driver)
 ```

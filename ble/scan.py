@@ -1,13 +1,15 @@
 """List nearby EcoFlow units (BLE manufacturer id 0xB5B5) and optionally save one serial.
 
     python scan.py            list EcoFlow units only; unrelated devices are never printed
-    python scan.py --save     if exactly one unit is found, write its serial to serial.txt
+    python scan.py --save     if exactly one supported unit is found, write its serial to serial.txt
 """
 import argparse
 import asyncio
 from pathlib import Path
 
 from bleak import BleakScanner
+
+import models
 
 ROOT = Path(__file__).resolve().parent
 
@@ -27,12 +29,17 @@ async def main(save):
         print("No EcoFlow advertised in 20 s. Close the phone app (the unit allows one BLE connection).")
         return 1
     for serial, (name, rssi) in found.items():
-        print(f"{serial}  {name}  rssi {rssi}")
+        model = models.resolve(serial)
+        print(f"{serial}  {name}  rssi {rssi}  model {model[1] if model else 'unsupported'}")
     if save:
         if len(found) != 1:
             print("More than one unit found; write the one you want into serial.txt yourself.")
             return 1
-        (ROOT / "serial.txt").write_text(next(iter(found)), encoding="ascii")
+        serial = next(iter(found))
+        if models.resolve(serial) is None:
+            print(f"{serial} is not a supported model. Supported: {', '.join(models.supported_names())}.")
+            return 1
+        (ROOT / "serial.txt").write_text(serial, encoding="ascii")
         print("Saved serial.txt")
     return 0
 

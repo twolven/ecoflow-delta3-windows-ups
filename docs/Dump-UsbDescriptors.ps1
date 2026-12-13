@@ -1,4 +1,4 @@
-# Dump-UsbDescriptors.ps1 — read a USB device's configuration descriptor (and the HID class descriptor's
+# Dump-UsbDescriptors.ps1 - read a USB device's configuration descriptor (and the HID class descriptor's
 # advertised report-descriptor length) through the parent hub's IOCTL_USB_GET_DESCRIPTOR_FROM_NODE_CONNECTION.
 # No driver changes, no admin needed. Written to document the EcoFlow DELTA 3 Plus HID bug; works for any device.
 param([string]$VidPid = 'VID_3746&PID_FFFF')
@@ -21,7 +21,7 @@ public static class U {
  public static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] i, int il, byte[] o, int ol, out int ret, IntPtr ov);
 }
 "@
-$h = [U]::CreateFile($hubPath, 3221225472u, [uint32]3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+$h = [U]::CreateFile($hubPath, [uint32]3221225472, [uint32]3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
 if ($h.IsInvalid) { throw "open hub failed: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
 
 function Req($type, $index, $wIndex, $len) {

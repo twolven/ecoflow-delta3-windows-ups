@@ -17,12 +17,21 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(ROOT / "vendor" / "ha-ef-ble" / "custom_components" / "ef_ble"))
+# Appended, not prepended: ef_ble/ also holds Home Assistant modules (select.py, number.py...) that would
+# shadow the standard library if they came first on the path.
+sys.path.append(str(ROOT / "vendor" / "ha-ef-ble" / "custom_components" / "ef_ble"))
 from bleak import BleakScanner
-from eflib.devices.delta3_plus import Device
 from eflib.pb import pd335_sys_pb2
 from eflib.logging_util import LogOptions
+import models
 from secure_store import load_user_id
+
+def read_text_file(path):
+    """Text of a hand-editable config file. PowerShell 5 `>` writes UTF-16, Notepad may add a BOM."""
+    raw = path.read_bytes()
+    encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    return raw.decode(encoding, errors="replace").strip()
+
 
 def load_serial(path=ROOT / "serial.txt"):
     """Serial of the unit to monitor: ECOFLOW_SERIAL, else serial.txt written by scan.py --save.
@@ -31,17 +40,42 @@ def load_serial(path=ROOT / "serial.txt"):
     """
     serial = os.environ.get("ECOFLOW_SERIAL", "").strip()
     if not serial and path.exists():
-        raw = path.read_bytes()
-        # Tolerate hand-written files: PowerShell 5 `>` writes UTF-16, Notepad may add a BOM.
-        encoding = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
-        serial = raw.decode(encoding, errors="replace").strip()
+        serial = read_text_file(path)
     # Advertised serials are up to 16 ASCII letters/digits.
     if not (serial.isascii() and serial.isalnum() and len(serial) <= 16):
         return ""
     return serial
 
 
+DEFAULT_LOW_BATTERY = 15
+# load_low_battery() runs at import, before logging is configured (under the service the warning would be
+# lost), so the message is remembered here and logged again by __main__ once logging is set up.
+LOW_BATTERY_WARNING = None
+
+
+def load_low_battery(path=ROOT / "low-battery.txt"):
+    """Low-battery threshold in percent: optional low-battery.txt (integer 5-90), else 15.
+
+    An unreadable or out-of-range value falls back to 15 with a warning rather than disabling LB.
+    """
+    global LOW_BATTERY_WARNING
+    if not path.exists():
+        return DEFAULT_LOW_BATTERY
+    try:
+        text = read_text_file(path)
+        value = int(text)
+        if text.isascii() and 5 <= value <= 90:
+            return value
+    except (ValueError, OSError):
+        pass
+    LOW_BATTERY_WARNING = f"Ignoring {path}: expected an integer from 5 to 90; using {DEFAULT_LOW_BATTERY}"
+    LOG.warning(LOW_BATTERY_WARNING)
+    return DEFAULT_LOW_BATTERY
+
+
 SERIAL = load_serial()
+MODEL = models.resolve(SERIAL) if SERIAL else None
+MODEL_NAME = MODEL[1] if MODEL else None
 UPS = "ecoflow_ble"
 PORT = 3494
 STALE_SECONDS = 45
@@ -57,10 +91,18 @@ FIELDS = {
     "pow_get_bms": "battery_net_power",
 }
 LOG = logging.getLogger("ecoflow_bridge")
+LOW_BATTERY = load_low_battery()
+HEALTH_REWRITE_SECONDS = 30
 
 
 class Telemetry:
-    def __init__(self):
+    def __init__(self, model="DELTA 3 Plus", low_battery=None):
+        self.model = model
+        self.low_battery = LOW_BATTERY if low_battery is None else low_battery
+        self.health_key = None
+        self.health_written = 0.0
+        self.firmware_fields = None     # union of field names seen on this connection
+        self.firmware_data = {}
         self.connected = False
         self.values = {}
         self.updated = {}
@@ -86,14 +128,14 @@ class Telemetry:
         if status is None:
             return None
         plugged = status == "OL"
-        if not plugged and battery <= 15:
+        if not plugged and battery <= self.low_battery:
             status += " LB"
         result = {
-            "device.mfr": "EcoFlow", "device.model": "DELTA 3 Plus",
+            "device.mfr": "EcoFlow", "device.model": self.model,
             "device.serial": SERIAL, "device.type": "ups",
-            "ups.mfr": "EcoFlow", "ups.model": "DELTA 3 Plus",
+            "ups.mfr": "EcoFlow", "ups.model": self.model,
             "ups.serial": SERIAL, "ups.status": status,
-            "battery.charge": str(round(battery, 2)), "battery.charge.low": "15",
+            "battery.charge": str(round(battery, 2)), "battery.charge.low": str(self.low_battery),
             "driver.name": "ecoflow-ble-readonly", "driver.version": "1.0",
         }
         for source, target in (("ac_input_power", "input.realpower"),
@@ -141,20 +183,46 @@ class Telemetry:
         self.battery_since = now if self.battery_since is None else self.battery_since
         return "OB" if now - self.battery_since >= 3 else None
 
-    def write_health(self):
-        now = time.monotonic()
+    def write_health(self, now=None):
+        """Write health.json; returns True if written.
+
+        Rewritten only when (connection, connected, fresh) changes or every HEALTH_REWRITE_SECONDS,
+        to spare the SSD. `fresh` must stay in the key: the installer waits for fresh && connected.
+        """
+        now = time.monotonic() if now is None else now
+        fresh = self.nut_values(now) is not None
+        key = (self.connection, self.connected, fresh)
+        if key == self.health_key and now - self.health_written < HEALTH_REWRITE_SECONDS:
+            return False
         payload = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                    "connection": self.connection, "connected": self.connected,
-                   "fresh": self.nut_values(now) is not None,
+                   "fresh": fresh,
                    "values": self.values,
                    "field_age_seconds": {key: round(now - value, 1) for key, value in self.updated.items()}}
         temporary = ROOT / "health.json.tmp"
         temporary.write_text(json.dumps(payload, indent=2))
         temporary.replace(ROOT / "health.json")
+        self.health_key = key
+        self.health_written = now
+        return True
+
+    def write_firmware_fields(self, diagnostic):
+        """Write firmware-fields.json when the per-connection union of field names grows.
+
+        Partial uploads (a subset of names already seen) cause no rewrite. The file holds the latest value
+        of every name seen so far on this connection.
+        """
+        names = frozenset(diagnostic)
+        if self.firmware_fields is not None and names <= self.firmware_fields:
+            return False
+        self.firmware_data.update(diagnostic)
+        (ROOT / "firmware-fields.json").write_text(json.dumps(self.firmware_data, indent=2))
+        self.firmware_fields = names | (self.firmware_fields or frozenset())
+        return True
 
 
-class ReadOnlyDelta(Device):
-    """DELTA 3 Plus, with configuration writes and clock synchronization blocked."""
+class ReadOnlyMixin:
+    """Blocks configuration writes and clock synchronization on any eflib Delta3Base device."""
     def __init__(self, ble_device, advertisement, telemetry):
         super().__init__(ble_device, advertisement, SERIAL)
         self.telemetry = telemetry
@@ -171,7 +239,7 @@ class ReadOnlyDelta(Device):
                           for field, value in message.ListFields()
                           if isinstance(value, (int, float, bool))
                           and any(key in field.name for key in ("plug", "flow", "ac_", "pow_"))}
-            (ROOT / "firmware-fields.json").write_text(json.dumps(diagnostic, indent=2))
+            self.telemetry.write_firmware_fields(diagnostic)
             result = await super().data_parse(packet)
             for field, value in message.ListFields():
                 if field.name in FIELDS:
@@ -180,6 +248,12 @@ class ReadOnlyDelta(Device):
                     self.telemetry.update(FIELDS[field.name], value)
             return result
         return True
+
+
+def make_read_only(device_class):
+    """Read-only subclass of an eflib device class (the mixin's overrides take precedence)."""
+    return type("ReadOnly" + device_class.__module__.rsplit(".", 1)[-1].title().replace("_", ""),
+                (ReadOnlyMixin, device_class), {})
 
 
 async def discover():
@@ -203,10 +277,12 @@ async def connect_once(telemetry):
     telemetry.values.clear()
     telemetry.updated.clear()
     telemetry.battery_since = None
+    telemetry.firmware_fields = None
+    telemetry.firmware_data = {}
     telemetry.connection = "discovering"
     telemetry.write_health()
     ble_device, adv = await discover()
-    device = ReadOnlyDelta(ble_device, adv, telemetry)
+    device = make_read_only(MODEL[0])(ble_device, adv, telemetry)
     device.with_disabled_reconnect().with_logging_options(LogOptions.MASKED)
 
     def state_changed(state):
@@ -217,7 +293,7 @@ async def connect_once(telemetry):
 
     device.on_connection_state_change(state_changed)
     try:
-        LOG.info("Connecting to DELTA 3 Plus; encryption type %s", device.scan_record.encrypt_type)
+        LOG.info("Connecting to %s; encryption type %s", telemetry.model, device.scan_record.encrypt_type)
         await device.connect(user_id=load_user_id(ROOT / "user-id.dpapi"), max_attempts=1)
         await asyncio.wait_for(device.wait_until_authenticated_or_error(raise_on_error=True), timeout=35)
         if not telemetry.connected:
@@ -281,6 +357,13 @@ async def telemetry_worker(telemetry, probe=False):
         await asyncio.sleep(5 if probe else 15)
 
 
+def unsupported_message():
+    if not SERIAL:
+        return "No valid EcoFlow serial configured. Run scan.py --save, or set ECOFLOW_SERIAL."
+    return (f"Serial prefix {SERIAL[:4]!r} is not a supported model. Supported: "
+            + ", ".join(models.supported_names()) + ".")
+
+
 def quote(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
@@ -298,9 +381,9 @@ async def nut_client(reader, writer, telemetry):
             elif command == ["NETVER"]:
                 response = "1.3"
             elif command == ["LIST", "UPS"]:
-                response = f'BEGIN LIST UPS\nUPS {UPS} "EcoFlow DELTA 3 Plus Bluetooth"\nEND LIST UPS'
+                response = f'BEGIN LIST UPS\nUPS {UPS} "EcoFlow {telemetry.model} Bluetooth"\nEND LIST UPS'
             elif len(parts) >= 3 and command[:2] == ["GET", "UPSDESC"] and parts[2] == UPS:
-                response = f'UPSDESC {UPS} "EcoFlow DELTA 3 Plus Bluetooth"'
+                response = f'UPSDESC {UPS} "EcoFlow {telemetry.model} Bluetooth"'
             elif command[:2] in (["GET", "VAR"], ["LIST", "VAR"]):
                 if len(parts) < 3 or parts[2] != UPS:
                     response = "ERR UNKNOWN-UPS"
@@ -329,7 +412,8 @@ async def nut_client(reader, writer, telemetry):
 
 
 async def main(probe=False):
-    telemetry = Telemetry()
+    telemetry = Telemetry(MODEL_NAME, LOW_BATTERY)
+    LOG.info("Model %s, low-battery threshold %s%%", MODEL_NAME, LOW_BATTERY)
     telemetry.write_health()
     server = await asyncio.start_server(lambda r, w: nut_client(r, w, telemetry), "127.0.0.1", PORT, limit=4096)
     LOG.info("Read-only NUT source listening on 127.0.0.1:%s; waiting for setup", PORT)
@@ -340,11 +424,24 @@ async def main(probe=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--probe", action="store_true", help="Test two read-only connect/read/disconnect cycles")
+    parser.add_argument("--model", action="store_true",
+                        help="Print the model name for the configured serial; exit 1 if unsupported")
     args = parser.parse_args()
+    if args.model:
+        if MODEL_NAME is None:
+            print(unsupported_message(), file=sys.stderr)
+            raise SystemExit(1)
+        print(MODEL_NAME)
+        raise SystemExit(0)
     handler = RotatingFileHandler(ROOT / "bridge.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s", handlers=[handler, logging.StreamHandler()])
+    if LOW_BATTERY_WARNING:
+        LOG.warning(LOW_BATTERY_WARNING)
     if not SERIAL:
         # Logged as well: under the SYSTEM task (pythonw) there is no console to show the exit message.
         LOG.error("No valid EcoFlow serial configured. Run scan.py --save, or set ECOFLOW_SERIAL.")
         raise SystemExit("No valid EcoFlow serial configured. Run scan.py --save, or set ECOFLOW_SERIAL.")
+    if MODEL is None:
+        LOG.error(unsupported_message())
+        raise SystemExit(unsupported_message())
     asyncio.run(main(args.probe))
